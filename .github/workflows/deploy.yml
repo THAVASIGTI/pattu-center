@@ -22,7 +22,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # ------------------------------------------------------------------
+      # Is the site meant to be down?
+      #
+      # scripts/apply-site-status.mjs writes out/.site-disabled when it has
+      # replaced every page with the error response, and out/ is committed,
+      # so the answer is already in the checkout.
+      #
+      # When it is down there is nothing to build. The deploy is 29 files of
+      # about a kilobyte each, with no stylesheet, no script and no image
+      # between them, and they are already here and already reviewed in the
+      # commit. Installing 400 packages and running Next to regenerate files
+      # that are then thrown away and overwritten would add nothing except
+      # ways to fail, which is not hypothetical: run 37 died in the build
+      # step six seconds in, and a takedown that cannot deploy because the
+      # compiler is unhappy is a takedown that does not happen.
+      #
+      # So the toolchain steps are skipped and the committed export is
+      # deployed as it stands. It is still checked, below and harder: every
+      # page must carry the response, not just the one that gets sampled.
+      # ------------------------------------------------------------------
+      - name: Site status
+        id: status
+        run: |
+          if [ -f out/.site-disabled ]; then
+            echo "disabled=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::THE SITE IS DISABLED. Deploying the committed error response without building. Set SITE_DISABLED to false in scripts/apply-site-status.mjs to put it back."
+          else
+            echo "disabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/setup-node@v4
+        if: steps.status.outputs.disabled != 'true'
         with:
           node-version: 22
           cache: npm
@@ -40,17 +71,21 @@ jobs:
       # local check still passes. Regenerate the lockfile with the same
       # version: npx npm@10 install
       - name: Pin npm
+        if: steps.status.outputs.disabled != 'true'
         run: npm install -g npm@10
 
       - name: Install dependencies
+        if: steps.status.outputs.disabled != 'true'
         run: npm ci
 
       - name: Type-check and lint
+        if: steps.status.outputs.disabled != 'true'
         run: |
           npx tsc --noEmit
           npm run lint
 
       - name: Build static export
+        if: steps.status.outputs.disabled != 'true'
         env:
           # Single source of truth: next.config.ts derives basePath from this,
           # and config/content.ts uses it to prefix image paths.
@@ -63,31 +98,48 @@ jobs:
         run: |
           set -euo pipefail
           test -f out/index.html || { echo "::error::no index.html"; exit 1; }
-          test -d out/_next      || { echo "::error::no _next/ assets"; exit 1; }
           # Without .nojekyll, Pages runs Jekyll and drops _next/ entirely,
           # taking every stylesheet and script with it.
           test -f out/.nojekyll  || { echo "::error::no .nojekyll"; exit 1; }
 
           # ----------------------------------------------------------------
           # Is this a deploy of the site, or of the "service disabled" page?
-          # scripts/apply-site-status.mjs drops the marker when it has
-          # replaced every page. A disabled export has no stylesheets, no
-          # scripts and no canonical URL, so the two checks below would fail
-          # it and nothing would deploy, which is the one outcome worse than
-          # either state. It gets its own checks instead: that the marker is
-          # telling the truth, and that it is telling it on every page.
+          #
+          # A disabled export has no stylesheets, no scripts and no canonical
+          # URL, so the asset checks below would fail it and nothing would
+          # deploy, which is the one outcome worse than either state. It gets
+          # its own checks instead, and they are stricter than the ones they
+          # replace: not a sample but every page, because when the site is
+          # down this export is deployed as committed rather than rebuilt,
+          # and the only thing standing between a bad commit and a half-live
+          # site is this check.
           # ----------------------------------------------------------------
           if [ -f out/.site-disabled ]; then
             TOTAL=$(find out -name '*.html' | wc -l)
             CARRY=$(grep -rl 'OptInRequired' --include='*.html' out | wc -l)
+            if [ "$TOTAL" -eq 0 ]; then
+              echo "::error::disabled export contains no pages at all"
+              exit 1
+            fi
             if [ "$CARRY" != "$TOTAL" ]; then
-              echo "::error::disabled build, but only $CARRY of $TOTAL pages carry the response"
+              echo "::error::disabled export, but only $CARRY of $TOTAL pages carry the response"
+              exit 1
+            fi
+            # 404.html is what Pages serves for a path that has no file, so
+            # it is the one page that must be right for "every URL" to hold.
+            grep -q 'OptInRequired' out/404.html || {
+              echo "::error::404.html does not carry the response"; exit 1; }
+            # Nothing of the site may be left in a page a visitor can reach.
+            if grep -rqi 'Kamatchi' --include='*.html' out; then
+              echo "::error::a page still contains site content"
               exit 1
             fi
             echo "::warning::THE SITE IS DISABLED. All $TOTAL pages serve the error response. Set SITE_DISABLED to false in scripts/apply-site-status.mjs to put it back."
-            echo "disabled: $TOTAL pages"
+            echo "disabled: $TOTAL pages, 404.html included"
             exit 0
           fi
+
+          test -d out/_next || { echo "::error::no _next/ assets"; exit 1; }
 
           # ----------------------------------------------------------------
           # The base path has to match where the site is actually served
