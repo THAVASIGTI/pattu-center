@@ -69,6 +69,27 @@ jobs:
           test -f out/.nojekyll  || { echo "::error::no .nojekyll"; exit 1; }
 
           # ----------------------------------------------------------------
+          # Is this a deploy of the site, or of the "service disabled" page?
+          # scripts/apply-site-status.mjs drops the marker when it has
+          # replaced every page. A disabled export has no stylesheets, no
+          # scripts and no canonical URL, so the two checks below would fail
+          # it and nothing would deploy, which is the one outcome worse than
+          # either state. It gets its own checks instead: that the marker is
+          # telling the truth, and that it is telling it on every page.
+          # ----------------------------------------------------------------
+          if [ -f out/.site-disabled ]; then
+            TOTAL=$(find out -name '*.html' | wc -l)
+            CARRY=$(grep -rl 'OptInRequired' --include='*.html' out | wc -l)
+            if [ "$CARRY" != "$TOTAL" ]; then
+              echo "::error::disabled build, but only $CARRY of $TOTAL pages carry the response"
+              exit 1
+            fi
+            echo "::warning::THE SITE IS DISABLED. All $TOTAL pages serve the error response. Set SITE_DISABLED to false in scripts/apply-site-status.mjs to put it back."
+            echo "disabled: $TOTAL pages"
+            exit 0
+          fi
+
+          # ----------------------------------------------------------------
           # The base path has to match where the site is actually served
           # from, and getting it wrong is silent: every page still returns
           # 200, the HTML is correct, and not one stylesheet, script or
